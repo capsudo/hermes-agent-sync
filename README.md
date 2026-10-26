@@ -8,8 +8,7 @@ Keep Hermes agents in sync by sharing their profile's instructions, preferences,
 
 ## What is synced
 
-File selection is configured by [`sync.yaml`](#1-setup-data-repository-with-syncyaml
-). The default selection includes:
+File selection is configured by [`sync.yaml`](#1-setup-data-repository-with-syncyaml). The default selection includes:
 
 | File | Description |
 | --- | --- |

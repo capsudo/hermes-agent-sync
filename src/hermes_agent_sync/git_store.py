@@ -1,7 +1,7 @@
 """Private bare Git cache: immutable reads and explicit successful-sync baselines.
 
-No checkout, worktree, data commits, hooks, filters, or submodule operations.
-The caller owns the cache location and must explicitly acknowledge success.
+No checkout, worktree, hooks, filters, or submodule operations. Data commits
+contain only reviewed eligible deltas; publication never acknowledges success.
 """
 
 import json
@@ -21,6 +21,10 @@ from hermes_agent_sync.snapshot import FileSnapshot, SkippedPath, Snapshot
 
 class GitError(RuntimeError):
     """Git data or transport cannot be trusted; never interpret failure as absence."""
+
+
+class PublishRejected(GitError):
+    """Fresh preflight tip differs; no push was attempted by this publication."""
 
 
 _TIMEOUT = 30
@@ -259,6 +263,7 @@ class GitStore:
         self.branch, self.repo_url = branch, repo_url
         _check_path(self.path)
         if self.path.exists():
+            self._validate_graph()
             self._validate_config()
             if self._git("rev-parse", "--is-bare-repository").strip() != b"true":
                 raise GitError("Cache must be a private bare repository")
@@ -281,9 +286,40 @@ class GitStore:
 
     def _git(self, *args: str, limit: int = _MAX_OUTPUT, data: bytes | None = None) -> bytes:
         _check_path(self.path)
+        self._validate_graph()
         if (self.path / "config").exists():
             self._validate_config()
-        return _command(["--git-dir=" + str(self.path), *args], self._env, limit=limit, data=data)
+        env = self._env
+        if args and args[0] == "commit-tree":
+            env = dict(
+                env,
+                GIT_AUTHOR_NAME="Profile Sync",
+                GIT_AUTHOR_EMAIL="profile-sync@example.invalid",
+                GIT_AUTHOR_DATE="@0 +0000",
+                GIT_COMMITTER_NAME="Profile Sync",
+                GIT_COMMITTER_EMAIL="profile-sync@example.invalid",
+                GIT_COMMITTER_DATE="@0 +0000",
+            )
+        return _command(["--git-dir=" + str(self.path), *args], env, limit=limit, data=data)
+
+    def _validate_graph(self) -> None:
+        """Require the original object graph, not local graft/shallow/alternate data.
+
+        --no-replace-objects does not disable grafts or shallow boundaries.
+        Reject presence without reading or modifying these unsupported files,
+        including dangling links and nonregular entries, before invoking Git.
+        """
+        try:
+            for directory in ("info", "objects/info"):
+                _check_path(self.path / directory)
+            for name in ("info/grafts", "shallow", "objects/info/alternates"):
+                try:
+                    (self.path / name).lstat()
+                except FileNotFoundError:
+                    continue
+                raise GitError("Unsupported cache graph substitution")
+        except OSError:
+            raise GitError("Cache graph metadata could not be validated") from None
 
     def _validate_config(self) -> None:
         """Only our own inert bare config may influence object/transport commands."""
@@ -331,6 +367,7 @@ class GitStore:
     def fetch(self) -> str:
         """Fetch one heads branch without creating or advancing a successful baseline."""
         baseline = self.baseline()
+        previous = self._refs().get(_FETCHED)
         # A forced *local fetch ref* detects remote rewrites; never a push or base update.
         self._git(
             "-c",
@@ -344,13 +381,18 @@ class GitStore:
             "+refs/heads/" + self.branch + ":" + _FETCHED,
         )
         commit = self._commit(self._git("rev-parse", "--verify", _FETCHED).decode().strip())
-        if baseline:
-            try:
-                self._git("merge-base", "--is-ancestor", baseline.commit, commit)
-            except GitError:
-                raise GitError(
-                    "Remote no longer descends from baseline; rebootstrap required"
-                ) from None
+        try:
+            for known in {previous, baseline.commit if baseline else None} - {None}:
+                self._git("merge-base", "--is-ancestor", known, commit)
+        except GitError:
+            # Do not let an untrusted rewrite become the next trusted observation.
+            if previous:
+                self._git("update-ref", "--no-deref", _FETCHED, previous, commit)
+            else:
+                self._git("update-ref", "--no-deref", "-d", _FETCHED, commit)
+            raise GitError(
+                "Remote no longer descends from observed history; rebootstrap required"
+            ) from None
         return commit
 
     def _commit(self, commit: str) -> str:
@@ -454,6 +496,243 @@ class GitStore:
             else:
                 skipped.append(SkippedPath(path, "not-selected"))
         return Snapshot(rules, tuple(files), tuple(skipped), tuple(directories))
+
+    def prepare_commit(
+        self,
+        parent: str,
+        files: tuple[FileSnapshot, ...],
+        deletions: tuple[str, ...] = (),
+        *,
+        transaction_id: str,
+    ) -> str:
+        """Overlay reviewed eligible deltas without checking out the complete tree."""
+        self._transaction_prefix(transaction_id)
+        parent = self._commit(parent)
+        if not isinstance(files, tuple) or not isinstance(deletions, tuple):
+            raise GitError("Prepared deltas must be tuples")
+        if len(files) + len(deletions) > _MAX_ENTRIES:
+            raise GitError("Prepared entry limit exceeded")
+        for item in files:
+            if (
+                not isinstance(item, FileSnapshot)
+                or type(item.mode) is not int
+                or item.mode not in {0o100644, 0o100755}
+                or not isinstance(item.data, bytes)
+            ):
+                raise GitError("Prepared files require regular modes and exact bytes")
+            if len(item.data) > _MAX_BLOB:
+                raise GitError("Prepared blob size limit exceeded")
+        rules = self.read_rules(parent)
+        snapshot = self.snapshot(parent, rules, approved_rules=rules)
+        paths = (*(item.path for item in files), *deletions)
+        seen = set()
+        for path in paths:
+            try:
+                forbidden = should_skip(path)
+                eligible = rules.matches(path) and snapshot.status(path) != "skipped"
+            except InvalidRules:
+                raise GitError("Invalid prepared path") from None
+            if forbidden or path == "sync.yaml" or not eligible:
+                raise GitError("Prepared path is not eligible")
+            if len(path.split("/")) > 65:
+                raise GitError("Prepared tree depth limit exceeded")
+            if path in seen:
+                raise GitError("Duplicate prepared path")
+            seen.add(path)
+        for path in seen:
+            parts = path.split("/")
+            if any("/".join(parts[:i]) in seen for i in range(1, len(parts))):
+                raise GitError("Prepared paths have an ancestry collision")
+        selected = {item.path: item for item in snapshot.files}
+        for path in deletions:
+            selected.pop(path, None)
+        selected.update((item.path, item) for item in files)
+        if sum(len(item.data) for item in selected.values()) > _MAX_TOTAL:
+            raise GitError("Prepared total size limit exceeded")
+        entries = self._entries(parent)
+        children = {"": {}}
+        for mode, kind, oid, path in entries:
+            directory, _, name = path.rpartition("/")
+            children.setdefault(directory, {})[name] = (mode, kind, oid)
+            if kind == "tree":
+                children.setdefault(path, {})
+        changed = set()
+        for item in files:
+            directory, _, name = item.path.rpartition("/")
+            oid = self._git("hash-object", "-w", "--stdin", data=item.data).decode().strip()
+            children.setdefault(directory, {})[name] = (format(item.mode, "o"), "blob", oid)
+            while directory:
+                changed.add(directory)
+                ancestor, _, component = directory.rpartition("/")
+                children.setdefault(ancestor, {}).setdefault(component, ("040000", "tree", ""))
+                directory = ancestor
+        for path in deletions:
+            directory, _, name = path.rpartition("/")
+            if name not in children.get(directory, {}):
+                continue
+            del children[directory][name]
+            while directory:
+                changed.add(directory)
+                directory = directory.rpartition("/")[0]
+
+        if sum(len(items) for items in children.values()) > _MAX_ENTRIES:
+            raise GitError("Prepared tree entry limit exceeded")
+        tree_bytes = sum(
+            len(f"{mode} {kind} {'0' * len(parent)}\t{directory}/{name}\0".encode())
+            for directory, items in children.items()
+            for name, (mode, kind, _) in items.items()
+        )
+        if tree_bytes > _MAX_TREE:
+            raise GitError("Prepared tree size limit exceeded")
+
+        def tree(directory):
+            records = []
+            for name, (mode, kind, oid) in sorted(children[directory].items()):
+                path = directory + "/" + name if directory else name
+                if kind == "tree" and path in changed:
+                    oid = tree(path)
+                    if oid is None:
+                        continue
+                records.append(f"{mode} {kind} {oid}\t{name}".encode() + b"\0")
+            if directory and not records:
+                return None
+            return self._git("mktree", "-z", data=b"".join(records)).decode().strip()
+
+        root = tree("")
+        original = self._git("rev-parse", parent + "^{tree}").decode().strip()
+        result = parent
+        if root != original:
+            result = (
+                self._git(
+                    "commit-tree",
+                    root,
+                    "-p",
+                    parent,
+                    data=b"Synchronize reviewed profile files\n",
+                )
+                .decode()
+                .strip()
+            )
+            self._commit(result)
+        self.pin(transaction_id, (parent,) if result == parent else (parent, result))
+        return result
+
+    @staticmethod
+    def _transaction_prefix(transaction_id: str) -> str:
+        if not isinstance(transaction_id, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction_id):
+            raise GitError("Invalid transaction ID")
+        return "refs/profile-sync/transactions/" + transaction_id + "/"
+
+    def _transaction_refs(self, prefix: str) -> dict[str, str]:
+        _check_path(self.path / prefix)
+        raw = self._git("for-each-ref", "--format=%(refname) %(objectname) %(symref)", prefix)
+        refs = {}
+        try:
+            for line in raw.decode("ascii").splitlines():
+                ref, oid, symbolic = line.split(" ", 2)
+                if (
+                    symbolic
+                    or not ref.startswith(prefix)
+                    or not re.fullmatch(r"0|[1-9][0-9]*", ref[len(prefix) :])
+                    or ref in refs
+                    or len(refs) >= _MAX_ENTRIES
+                ):
+                    raise ValueError
+                self._commit(oid)
+                target = self.path / ref
+                _check_path(target.parent)
+                if os.path.lexists(target):
+                    info = target.lstat()
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_size > 256
+                        or target.read_bytes() != (oid + "\n").encode("ascii")
+                    ):
+                        raise ValueError
+                refs[ref] = oid
+            directory = self.path / prefix
+            if directory.exists():
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if prefix + entry.name not in refs or not entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            raise ValueError
+        except (OSError, ValueError, UnicodeError):
+            raise GitError("Invalid transaction reference state") from None
+        return refs
+
+    def pin(self, transaction_id: str, commits: tuple[str, ...]) -> None:
+        """Append idempotent, atomic pins; never mutate remote or baseline refs."""
+        prefix = self._transaction_prefix(transaction_id)
+        if not isinstance(commits, tuple) or not commits or len(commits) > _MAX_ENTRIES:
+            raise GitError("Pinned commits require a nonempty bounded tuple")
+        seen = set()
+        for commit in commits:
+            self._commit(commit)
+            if commit in seen:
+                raise GitError("Duplicate pinned commit")
+            seen.add(commit)
+        refs = self._transaction_refs(prefix)
+        existing = set(refs.values())
+        index = max((int(ref[len(prefix) :]) for ref in refs), default=-1) + 1
+        updates = ["start", *(f"verify {ref} {oid}" for ref, oid in refs.items())]
+        for commit in commits:
+            if commit not in existing:
+                updates.append(f"create {prefix}{index} {commit}")
+                existing.add(commit)
+                index += 1
+        if len(existing) > _MAX_ENTRIES:
+            raise GitError("Transaction reference limit exceeded")
+        updates += ["prepare", "commit"]
+        self._git(
+            "update-ref", "--no-deref", "--stdin", data=("\n".join(updates) + "\n").encode("ascii")
+        )
+
+    def unpin(self, transaction_id: str) -> None:
+        """Delete only this transaction's owned pins using expected object IDs."""
+        refs = self._transaction_refs(self._transaction_prefix(transaction_id))
+        if not refs:
+            return
+        updates = [
+            "start",
+            *(f"delete {ref} {oid}" for ref, oid in refs.items()),
+            "prepare",
+            "commit",
+        ]
+        self._git(
+            "update-ref", "--no-deref", "--stdin", data=("\n".join(updates) + "\n").encode("ascii")
+        )
+
+    def publish(self, commit: str, *, expected_remote: str) -> None:
+        """Publish by normal fast-forward push after checking the exact reviewed tip."""
+        commit = self._commit(commit)
+        expected_remote = self._commit(expected_remote)
+        if self.fetch() != expected_remote:
+            raise PublishRejected("Remote destination changed; retry comparison")
+        self._git("merge-base", "--is-ancestor", expected_remote, commit)
+        self._git(
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--no-recurse-submodules",
+            "--",
+            self.repo_url,
+            commit + ":refs/heads/" + self.branch,
+        )
+        if not self.is_published(commit):
+            raise GitError("Published result could not be confirmed")
+
+    def is_published(self, commit: str) -> bool:
+        """Fetch the bound branch and confirm result ancestry, never guess on failure."""
+        commit = self._commit(commit)
+        tip = self.fetch()
+        # Unlike merge-base's exit code 1, a count separates definite non-ancestry
+        # (including unrelated histories) from object/transport failures.
+        count = self._git("rev-list", "--count", commit, "--not", tip).strip()
+        if not re.fullmatch(rb"0|[1-9][0-9]*", count):
+            raise GitError("Invalid publication ancestry result")
+        return count == b"0"
 
     def _refs(self) -> dict[str, str]:
         output = self._git(
