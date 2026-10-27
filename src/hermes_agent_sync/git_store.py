@@ -15,8 +15,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from hermes_agent_sync.selection import InvalidRules, SelectionRules, parse_rules, should_skip
-from hermes_agent_sync.snapshot import FileSnapshot, SkippedPath, Snapshot
+from .selection import InvalidRules, SelectionRules, parse_rules, should_skip
+from .snapshot import FileSnapshot, SkippedPath, Snapshot
 
 
 class GitError(RuntimeError):

@@ -11,11 +11,11 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from hermes_agent_sync.comparison import PreparedComparison, compare_snapshots
-from hermes_agent_sync.merging import MergeError, build_merge_plan, validate_resolution
-from hermes_agent_sync.review import ReviewResult, build_review_request
-from hermes_agent_sync.selection import InvalidRules, SelectionRules, should_skip
-from hermes_agent_sync.snapshot import FileSnapshot
+from .comparison import PreparedComparison, compare_snapshots
+from .merging import MergeError, build_merge_plan, validate_resolution
+from .review import ReviewResult, build_review_request
+from .selection import InvalidRules, SelectionRules, should_skip
+from .snapshot import FileSnapshot
 
 
 class ExecutionError(RuntimeError):
@@ -27,7 +27,7 @@ class RecoveryRequired(ExecutionError):
 
 
 def _profile(root: Path):
-    from hermes_agent_sync.safe_io import SafeProfile
+    from .safe_io import SafeProfile
 
     return SafeProfile(root)
 
@@ -42,10 +42,20 @@ class ExecutionResult:
 class SyncExecutor:
     """Serialize one profile's apply/publication/recovery; never run a model here."""
 
-    def __init__(self, store, profile_home: Path, journal, *, binding: str, memory_guard=None):
+    def __init__(
+        self,
+        store,
+        profile_home: Path,
+        journal,
+        *,
+        binding: str,
+        memory_guard=None,
+        on_completed=None,
+    ):
         self.store, self.journal, self.binding = store, journal, binding
         self.profile_home = Path(profile_home).absolute()
         self.memory_guard = memory_guard
+        self.on_completed = on_completed
         cache, records = Path(store.path).absolute(), Path(journal.path).absolute()
         for storage in (cache, records):
             if storage.is_relative_to(self.profile_home) and storage != self.profile_home:
@@ -104,7 +114,7 @@ class SyncExecutor:
         remote = {entry.path: entry for entry in prepared.remote.files}
         profile = _profile(self.profile_home)
         # Recheck full selected context before preparing/pinning a result.
-        from hermes_agent_sync.snapshot import collect_snapshot
+        from .snapshot import collect_snapshot
 
         if self.profile_home.exists():
             fresh = collect_snapshot(
@@ -229,7 +239,7 @@ class SyncExecutor:
             try:
                 self.store.publish(result, expected_remote=fetched)
             except Exception as error:
-                from hermes_agent_sync.git_store import PublishRejected
+                from .git_store import PublishRejected
 
                 if isinstance(error, PublishRejected):
                     # Verified preflight mismatch: no push was attempted.
@@ -273,10 +283,17 @@ class SyncExecutor:
             raise RecoveryRequired("Baseline changed outside this transaction")
         record["stage"] = "acknowledged"
         self._save(record)
-        # Clear durable journal before dropping pins: crash can only leave harmless pins.
+        return self._complete(record, result, "completed")
+
+    def _complete(self, record, commit, status):
+        result = ExecutionResult(record["transaction_id"], commit, status)
+        # The native workflow must durably acknowledge completion before evidence
+        # is removed. A failed callback retains the exact recoverable journal.
+        if self.on_completed is not None:
+            self.on_completed(result)
         self.journal.clear()
         self.store.unpin(record["transaction_id"])
-        return ExecutionResult(record["transaction_id"], result, "completed")
+        return result
 
     def _load(self, approved_identity, approved_rules):
         record = self.journal.read()
@@ -476,9 +493,7 @@ class SyncExecutor:
                     self._save(record)
             try:
                 if action == "restore":
-                    self.journal.clear()
-                    self.store.unpin(record["transaction_id"])
-                    return ExecutionResult(record["transaction_id"], record["fetched"], "restored")
+                    return self._complete(record, record["fetched"], "restored")
                 return self._publish(record)
             except ExecutionError:
                 raise

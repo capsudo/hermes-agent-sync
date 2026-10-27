@@ -1,3 +1,4 @@
+include __init__.py plugin.yaml
 recursive-include tests *.py
 prune .private
 prune .scratch

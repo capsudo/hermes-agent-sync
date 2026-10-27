@@ -3,9 +3,9 @@
 import difflib
 from dataclasses import dataclass
 
-from hermes_agent_sync.comparison import ChangePreview, Comparison
-from hermes_agent_sync.selection import InvalidRules, should_skip
-from hermes_agent_sync.snapshot import FileSnapshot
+from .comparison import ChangePreview, Comparison
+from .selection import InvalidRules, should_skip
+from .snapshot import FileSnapshot
 
 
 class MergeError(ValueError):

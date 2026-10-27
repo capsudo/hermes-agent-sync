@@ -6,14 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from hermes_agent_sync.selection import SelectionRules
-from hermes_agent_sync.snapshot import collect_snapshot
+from .selection import SelectionRules
+from .snapshot import collect_snapshot
 
 if TYPE_CHECKING:
-    from hermes_agent_sync.git_store import GitStore
+    from .git_store import GitStore
 
-from hermes_agent_sync.selection import InvalidRules, should_skip
-from hermes_agent_sync.snapshot import FileSnapshot, Snapshot
+from .selection import InvalidRules, should_skip
+from .snapshot import FileSnapshot, Snapshot
 
 
 class ComparisonError(ValueError):

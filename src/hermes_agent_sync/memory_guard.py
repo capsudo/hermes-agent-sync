@@ -26,7 +26,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from hermes_agent_sync.snapshot import FileSnapshot
+from .snapshot import FileSnapshot
 
 ENTRY_DELIMITER = "\n§\n"
 MEMORY_PATHS = frozenset({"memories/USER.md", "memories/MEMORY.md"})
@@ -304,7 +304,7 @@ def native_memory_guard(
         ):
             raise ValueError
         # Reject profile/ancestor links and bind directory identity, not just name.
-        from hermes_agent_sync.snapshot import _open_root
+        from .snapshot import _open_root
 
         with _open_root(home) as descriptor:
             info = os.fstat(descriptor)

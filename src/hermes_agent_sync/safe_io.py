@@ -14,8 +14,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from hermes_agent_sync.selection import InvalidRules, should_skip
-from hermes_agent_sync.snapshot import FileSnapshot, SnapshotError, _read_file
+from .selection import InvalidRules, should_skip
+from .snapshot import FileSnapshot, SnapshotError, _read_file
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_JOURNAL_BYTES = 200 * 1024 * 1024

@@ -20,9 +20,7 @@ from importlib.resources import files
 
 import yaml
 
-DEFAULT_RULES_TEXT = (
-    files("hermes_agent_sync").joinpath("default-sync.yaml").read_text(encoding="utf-8")
-)
+DEFAULT_RULES_TEXT = files(__package__).joinpath("default-sync.yaml").read_text(encoding="utf-8")
 
 MAX_RULES_BYTES = 65_536
 MAX_PATTERNS = 256

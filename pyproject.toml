@@ -15,13 +15,20 @@ dev = [
     "build>=1.2,<2",
     "pytest>=8.3,<10",
     "ruff>=0.11,<1",
+    "setuptools>=77,<83",
 ]
 
 [project.scripts]
 hermes-agent-sync = "hermes_agent_sync.cli:main"
 
+[project.entry-points."hermes_agent.plugins"]
+profile-sync = "hermes_agent_sync.plugin:register"
+
 [tool.setuptools.package-data]
 hermes_agent_sync = ["default-sync.yaml"]
+
+[tool.setuptools.data-files]
+"share/hermes-agent/plugins/profile-sync" = ["plugin.yaml"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

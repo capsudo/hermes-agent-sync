@@ -8,10 +8,10 @@ import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from hermes_agent_sync.snapshot import FileSnapshot
+from .snapshot import FileSnapshot
 
 if TYPE_CHECKING:
-    from hermes_agent_sync.merging import MergePlan
+    from .merging import MergePlan
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_CONTEXT_FILES = 128
@@ -185,7 +185,7 @@ def _reviewed(plan: "MergePlan", decisions: tuple[ReviewDecision, ...]) -> tuple
                 raise ReviewError("Model accepted an unresolved candidate")
             result = candidate.result
         else:
-            from hermes_agent_sync.merging import MergeError, validate_resolution
+            from .merging import MergeError, validate_resolution
 
             result = FileSnapshot(change.path, decision.text.encode("utf-8"), decision.mode)
             try:
@@ -219,7 +219,7 @@ def review_plan(
     Questions/proposals are returned, not delivered or approved here. Persistence,
     human answers, stale-input revalidation, and safe apply belong to later steps.
     """
-    from hermes_agent_sync.merging import MergeError, MergePlan, build_merge_plan
+    from .merging import MergeError, MergePlan, build_merge_plan
 
     if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
         raise ReviewError("Review attempts must be between one and three")

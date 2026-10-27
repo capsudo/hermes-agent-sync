@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from hermes_agent_sync.selection import SelectionRules, parse_rules, should_skip
+from .selection import SelectionRules, parse_rules, should_skip
 
 
 @dataclass(frozen=True)

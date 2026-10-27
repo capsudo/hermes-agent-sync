@@ -1,0 +1,24 @@
+name: profile-sync
+version: 0.1.0.dev0
+manifest_version: 2
+api_version: 1
+description: Review and synchronize selected Hermes profile files through a private Git repository.
+provides_tools:
+  - profile_sync
+python_dependencies:
+  - "PyYAML>=6,<7"
+config_schema:
+  data-repo-url:
+    type: str
+    default: ""
+    required: true
+    description: Private Git repository URL for the selected profile files.
+  data-repo-branch:
+    type: str
+    default: ""
+    required: true
+    description: Explicit branch in the profile data repository.
+  memory-guard-enabled:
+    type: bool
+    default: false
+    description: Explicit opt-in to native memory policy checks when MEMORY.md is selected.
