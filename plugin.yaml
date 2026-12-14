@@ -5,6 +5,10 @@ api_version: 1
 description: Review and synchronize selected Hermes profile files through a private Git repository.
 provides_tools:
   - profile_sync
+provides_hooks:
+  - pre_gateway_dispatch
+  - on_session_end
+  - pre_llm_call
 python_dependencies:
   - "PyYAML>=6,<7"
 config_schema:
@@ -21,4 +25,8 @@ config_schema:
   memory-guard-enabled:
     type: bool
     default: false
-    description: Explicit opt-in to native memory policy checks when MEMORY.md is selected.
+    description: Explicit opt-in to native policy checks for selected USER.md or MEMORY.md files.
+  scheduled-enabled:
+    type: bool
+    default: false
+    description: Explicit opt-in for the approved no-agent scheduled driver; manual first sync and frozen scope approval are also required.

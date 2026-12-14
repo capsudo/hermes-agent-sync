@@ -58,6 +58,9 @@ jobs:
       - name: Test fresh wheel installation outside the checkout
         run: |
           python -m venv .scratch/wheel-venv
-          .scratch/wheel-venv/bin/python -m pip install dist/*.whl 'pytest>=8.3,<10'
+          # Packaging tests also need build/setuptools; keep the source uninstalled.
+          for wheel in dist/*.whl; do
+            .scratch/wheel-venv/bin/python -m pip install "${wheel}[dev]"
+          done
           cd .scratch
           wheel-venv/bin/python -m pytest "$GITHUB_WORKSPACE/tests"

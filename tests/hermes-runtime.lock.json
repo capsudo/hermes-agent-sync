@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "repository": "https://github.com/NousResearch/hermes-agent.git",
+  "release": "0.22.2",
+  "commit": "d923a5eb487a17c0a68801bba9ef0f56c81040a8",
+  "documentation": "https://hermes-agent.nousresearch.com/docs/reference/package-management#developer-workflow",
+  "setup": "source ./activate",
+  "test_environment": "Official PM activation provisions an isolated all-extra environment with dev and test groups at this commit.",
+  "source_sha256": {
+    "activate": "d9b7c3820f6f8edc368f863031a9cf62b715f54f30b395f9749490f46d9564f7",
+    "setup-hermes.sh": "ca5617453b0c60a97b2ca3dc9d3289f47a9c12f83ff108fa13773603fe57d836",
+    "scripts/_activation.sh": "04b272552bcf00deb4c7b951535252db62de292dc5df32923edb492d605b7946",
+    "pm/lock.json": "49b79259220160f147255078a19af541a5f328d3871c8041cc1eb909d19eb549",
+    "pm/pyproject.toml": "35f379288ba23c169b0f3437acc4d156e2d507ced2ac34a2819d2757328a0ec5",
+    "pm/uv.lock": "735e1e9847f7b3c5f2c50ae9818573d18f71d02f6f0ea12be80a55ce03e8d831",
+    "pyproject.toml": "ff41b097147124ff2eb51a437d5f44eddea35104900c1c79c7edfb8b7352d901",
+    "uv.lock": "16300cf807347b7fcfa3c19963f5fe950913fdb3e41e3c649ea724bc7dc997da"
+  }
+}

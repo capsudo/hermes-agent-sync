@@ -2,8 +2,8 @@
 """Isolated installed-writer probe against the actual installed MemoryStore.
 
 Run this standalone script with
-/opt/hermes/.venv/bin/python -I native_memory_lock_probe.py --runtime /opt/hermes
---scratch /opt/data/cache/scratch. Only disposable synthetic profiles are touched.
+${HERMES_TEST_PYTHON} -I native_memory_lock_probe.py --runtime ${HERMES_TEST_RUNTIME}
+--scratch .scratch/native-memory. Only disposable synthetic profiles are touched.
 This proves cooperating MemoryStore writers, NOT hosted plugin/UI deployment.
 """
 

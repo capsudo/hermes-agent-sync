@@ -87,6 +87,7 @@ def classic_cli(host):
     register(
         SimpleNamespace(
             get_config=lambda key, default=None: config.get(key, default),
+            register_hook=lambda *args, **kwargs: None,
             register_tool=lambda **kwargs: None,
             register_command=lambda name, handler, **kwargs: commands.append(handler),
         )
@@ -359,6 +360,7 @@ def test_native_ui_source_only_raw_command_reaches_real_service(host, surface):
     config = {"data-repo-url": "https://example.invalid/profile.git", "data-repo-branch": "main"}
     ctx = SimpleNamespace(
         get_config=lambda key, default=None: config.get(key, default),
+        register_hook=lambda *args, **kwargs: None,
         register_tool=lambda **kwargs: None,
         register_command=lambda name, handler, **kwargs: commands.append(handler),
     )
@@ -414,17 +416,6 @@ def gateway(host):
     )
 
 
-def test_gateway_slash_source_is_consistent_and_stable_across_session_rotation(host):
-    source = gateway(host)
-    first = api().current_identity(source=source, platform="telegram")
-    host.env["HERMES_SESSION_ID"] = "new-session"
-    assert api().current_identity(source=source).key == first.key
-    source.user_name = "Different display name"
-    assert api().current_identity(source=source).key == first.key
-    host.env["HERMES_SESSION_USER_ID"] = source.user_id = "other-user"
-    assert api().current_identity(source=source).key != first.key
-
-
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -449,7 +440,9 @@ def test_gateway_source_mismatch_or_ambiguous_route_is_rejected(host, field, val
 
 def test_gateway_raw_only_context_is_explicitly_unsupported(host):
     gateway(host)
-    with pytest.raises(api().HostContextError, match="messaging is unsupported"):
+    with pytest.raises(
+        api().HostContextError, match="Cannot verify attended native calling context"
+    ):
         api().current_identity()
 
 
@@ -505,8 +498,9 @@ def snapshot(text):
     return FileSnapshot("memories/USER.md", text.encode(), 0o100644)
 
 
-def test_memory_guard_binds_direct_slash_execution_consent_to_exact_evidence(memory_host):
+def test_memory_guard_validates_change_when_native_approval_is_off(memory_host):
     host, config, modules, ctx = memory_host
+    config["memory"]["write_approval"] = False
     identity = api().current_identity()
     guard = api().memory_guard(
         ctx, host.home, consent="direct-slash-execution-1", principal=identity.principal
@@ -531,14 +525,11 @@ def test_memory_manual_without_consent_remains_blocked(memory_host):
 
 
 @pytest.mark.parametrize("mutation", ["identity", "profile", "policy", "target", "plugin"])
-@pytest.mark.parametrize("approval_on", [True, False])
-def test_guard_rechecks_host_scope_even_when_native_approval_is_off(
-    memory_host, mutation, approval_on
-):
+def test_guard_rechecks_host_scope_when_native_approval_is_off(memory_host, mutation):
     from hermes_agent_sync.memory_guard import MemoryGuardError
 
     host, config, modules, ctx = memory_host
-    config["memory"]["write_approval"] = approval_on
+    config["memory"]["write_approval"] = False
     ident = api().current_identity()
     guard = api().memory_guard(ctx, host.home, consent="execution", principal=ident.principal)
     before, after = snapshot("A"), snapshot("B")
@@ -572,15 +563,6 @@ def test_guard_does_not_mint_approval_for_unrelated_attestation(memory_host):
         guard.validate("memories/USER.md", snapshot("A"), snapshot("B"), approval=approval)
 
 
-def test_gateway_memory_direct_slash_consent_keeps_source_bound(memory_host):
-    host, config, modules, ctx = memory_host
-    source = gateway(host)
-    identity = api().current_identity(source=source)
-    guard = api().memory_guard(ctx, host.home, consent="execution", principal=identity.principal)
-    approval = guard.bind_approval("memories/USER.md", None, snapshot("B"), attestation="execution")
-    guard.validate("memories/USER.md", None, snapshot("B"), approval=approval)
-
-
 def test_unattended_gateway_even_with_source_fails_closed(host):
     source = gateway(host)
     source.platform = "api_server"
@@ -593,13 +575,13 @@ def test_unattended_gateway_even_with_source_fails_closed(host):
     "policy,consent,allowed",
     [
         (True, None, False),
-        (True, "exact-execution", True),
+        (True, "exact-execution", False),
         (False, None, True),
         ("unknown", "exact-execution", False),
         (True, True, False),
     ],
 )
-def test_skill_policy_requires_direct_specific_consent(memory_host, policy, consent, allowed):
+def test_skill_policy_requires_native_approval_off(memory_host, policy, consent, allowed):
     host, config, modules, ctx = memory_host
     config["skills"]["write_approval"] = policy
     principal = api().current_identity().principal
@@ -619,3 +601,212 @@ def test_skill_policy_wrong_principal_or_profile_and_unknown_capability_fail_clo
     del modules["tools.write_approval"].SKILLS
     with pytest.raises(api().HostContextError):
         api().validate_skill_policy(host.home, consent="execution", principal=principal)
+
+
+def test_bot_chat_compression_rotation_keeps_scheduled_principal(host, monkeypatch):
+    """The scheduler and attended canonical chat share one profile-scoped principal."""
+    host.env.update(
+        HERMES_SESSION_PLATFORM="",
+        HERMES_SESSION_SOURCE="desktop",
+        HERMES_SESSION_ID="bot-tip-a",
+        HERMES_SESSION_KEY="bot-tip-a",
+    )
+    ids = {"tip": "bot-tip-a"}
+    db_path = host.home / "state.db"
+    db_path.write_bytes(b"fixture")
+
+    class DB:
+        def __init__(self, *, db_path, read_only):
+            assert db_path == host.home / "state.db"
+            assert read_only is True
+
+        def get_session_by_title(self, title):
+            assert title == "Bot Chat"
+            return {"id": "root"}
+
+        def get_compression_tip(self, root):
+            assert root == "root"
+            return ids["tip"]
+
+        def get_compression_lineage(self, tip):
+            assert tip == ids["tip"]
+            return ["root", tip]
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "hermes_state", SimpleNamespace(SessionDB=DB))
+    resolver = getattr(api(), "scheduled_bot_identity", None)
+    assert callable(resolver), "scheduled Bot Chat identity not implemented"
+    scheduled = resolver()
+    attended = api().current_identity()
+    assert scheduled.principal == attended.principal
+    ids["tip"] = "bot-tip-b"
+    host.env.update(HERMES_SESSION_ID="bot-tip-b", HERMES_SESSION_KEY="bot-tip-b")
+    assert api().current_identity().principal == scheduled.principal
+    assert api().scheduled_bot_identity().principal == scheduled.principal
+
+
+def test_scheduled_review_accepts_native_bot_chat_one_shot_without_granting_consent(
+    host, monkeypatch
+):
+    host.env.update(
+        HERMES_SESSION_PLATFORM="",
+        HERMES_SESSION_SOURCE="oneshot",
+        HERMES_SINGLE_QUERY_SESSION="1",
+        HERMES_SESSION_ID="bot-tip",
+        HERMES_SESSION_KEY="bot-tip",
+    )
+    (host.home / "state.db").write_bytes(b"fixture")
+
+    class DB:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_session_by_title(self, title):
+            return {"id": "root"}
+
+        def get_compression_tip(self, root):
+            return "bot-tip"
+
+        def get_compression_lineage(self, tip):
+            return ["root", "bot-tip"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "hermes_state", SimpleNamespace(SessionDB=DB))
+    resolver = getattr(api(), "current_scheduled_review_identity", None)
+    assert callable(resolver), "one-shot Bot Chat review identity not implemented"
+    identity = resolver()
+    assert identity.principal == api().scheduled_bot_identity().principal
+    with pytest.raises(api().HostContextError):
+        api().current_identity()
+    with pytest.raises(api().HostContextError):
+        api()._bound_identity(identity.principal)
+
+
+def test_scheduled_review_bot_identity_rejects_mismatched_sid_and_key(host, monkeypatch):
+    host.env.update(
+        HERMES_SESSION_PLATFORM="",
+        HERMES_SESSION_SOURCE="oneshot",
+        HERMES_SINGLE_QUERY_SESSION="1",
+        HERMES_SESSION_ID="another-session",
+        HERMES_SESSION_KEY="bot-tip",
+    )
+    (host.home / "state.db").write_bytes(b"fixture")
+
+    class DB:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_session_by_title(self, title):
+            return {"id": "root"}
+
+        def get_compression_tip(self, root):
+            return "bot-tip"
+
+        def get_compression_lineage(self, tip):
+            return ["root", "bot-tip"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "hermes_state", SimpleNamespace(SessionDB=DB))
+    with pytest.raises(api().HostContextError):
+        api().current_scheduled_review_identity()
+
+
+def test_scheduled_memory_guard_allows_native_policy_off(memory_host):
+    from hermes_agent_sync.memory_guard import MemoryGuardError
+
+    host, config, modules, ctx = memory_host
+    config["memory"]["write_approval"] = False
+    factory = getattr(api(), "scheduled_memory_guard", None)
+    assert callable(factory), "scheduled memory guard is not implemented"
+    guard = factory(ctx, host.home)
+    before, after = snapshot("Before"), snapshot("After")
+    guard.validate("memories/USER.md", before, after)
+    config["memory"]["write_approval"] = True
+    with pytest.raises((MemoryGuardError, api().HostContextError)):
+        guard.validate("memories/USER.md", before, after)
+
+
+def test_scheduled_memory_changes_are_blocked_when_native_approval_required(memory_host):
+    host, config, modules, ctx = memory_host
+    config["memory"]["write_approval"] = True
+    with pytest.raises(api().HostContextError):
+        api().scheduled_memory_guard(ctx, host.home)
+
+
+def test_scheduled_skill_policy_denies_approval_required_and_unknown(memory_host):
+    host, config, modules, ctx = memory_host
+    for value in (True, "on", "unknown", 1):
+        config["skills"]["write_approval"] = value
+        with pytest.raises(api().HostContextError):
+            api().validate_scheduled_skill_policy(host.home)
+    config["skills"]["write_approval"] = False
+    api().validate_scheduled_skill_policy(host.home)
+
+
+def test_scheduled_skill_policy_off_allows_string_boolean_like_native(memory_host):
+    host, config, modules, ctx = memory_host
+    for value in (False, "off", "false", "0"):
+        config["skills"]["write_approval"] = value
+        modules["tools.write_approval"].write_approval_enabled = lambda subsystem: False
+        api().validate_scheduled_skill_policy(host.home)
+
+
+def test_native_host_rechecks_runtime_policy_before_every_scheduled_apply(memory_host):
+    host, config, modules, ctx = memory_host
+    config["skills"]["write_approval"] = False
+    api().validate_scheduled_skill_policy(host.home)
+    config["skills"]["write_approval"] = True
+    with pytest.raises(api().HostContextError):
+        api().validate_scheduled_skill_policy(host.home)
+
+
+def test_native_ui_commands_use_operator_trust_and_require_revision(host, monkeypatch):
+    """Operator-configured /loop uses this path too; no physical-human attestation."""
+    import json
+
+    from hermes_agent_sync.integration import SyncService
+    from hermes_agent_sync.plugin import register
+
+    host.env.update(HERMES_SESSION_SOURCE="desktop", HERMES_SESSION_PLATFORM="")
+    calls = []
+    commands = []
+    context = SimpleNamespace(
+        get_config=lambda key, default=None: {
+            "data-repo-url": "https://example.invalid/profile.git",
+            "data-repo-branch": "master",
+        }.get(key, default),
+        register_hook=lambda *args, **kwargs: None,
+        register_tool=lambda **kwargs: None,
+        register_command=lambda name, handler, **kwargs: commands.append(handler),
+    )
+    transport = SimpleNamespace(current_transport=lambda: None)
+    monkeypatch.setitem(sys.modules, "tui_gateway.transport", transport)
+    monkeypatch.setattr(
+        SyncService, "command", lambda self, *a, **kw: calls.append((a, kw)) or "{}"
+    )
+    register(context)
+    result = json.loads(commands[0]("answer synthetic-id keep"))
+    assert result == {}
+    assert calls[0][0] == ("answer synthetic-id keep",)
+    assert calls[0][1]["require_revision"] is True
+
+
+def test_classic_cli_commands_use_operator_trust_and_require_revision(classic_cli, monkeypatch):
+    """Classic CLI shares native input trust; it does not attest a physical human."""
+    from hermes_agent_sync.integration import SyncService
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    calls = []
+    monkeypatch.setattr(
+        SyncService, "command", lambda self, *a, **kw: calls.append((a, kw)) or "{}"
+    )
+    result = classic_cli.dispatch("answer synthetic-id keep")
+    assert result == {}
+    assert calls[0][0] == ("answer synthetic-id keep",)
+    assert calls[0][1]["require_revision"] is True

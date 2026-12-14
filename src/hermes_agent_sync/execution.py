@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -42,6 +43,10 @@ class ExecutionResult:
 class SyncExecutor:
     """Serialize one profile's apply/publication/recovery; never run a model here."""
 
+    # before_write(path, before, after) runs at each actual apply, including
+    # recovery. Raise or return False to deny; None indicates success. The
+    # caller supplies trusted checks: the callback is not native approval, and
+    # its check cannot be atomic with the final filesystem mutation.
     def __init__(
         self,
         store,
@@ -51,11 +56,19 @@ class SyncExecutor:
         binding: str,
         memory_guard=None,
         on_completed=None,
+        before_apply=None,
+        before_write=None,
+        mutation_scope=None,
     ):
         self.store, self.journal, self.binding = store, journal, binding
         self.profile_home = Path(profile_home).absolute()
         self.memory_guard = memory_guard
         self.on_completed = on_completed
+        self.before_apply = before_apply
+        self.before_write = before_write
+        if mutation_scope is not None and not callable(mutation_scope):
+            raise ExecutionError("Mutation scope must be a trusted context manager factory")
+        self.mutation_scope = mutation_scope
         cache, records = Path(store.path).absolute(), Path(journal.path).absolute()
         for storage in (cache, records):
             if storage.is_relative_to(self.profile_home) and storage != self.profile_home:
@@ -77,6 +90,7 @@ class SyncExecutor:
         approved_identity: str,
         approved_rules,
         writers_paused: bool = False,
+        allow_uncooperative_writers: bool = False,
         confirmed_deletions: tuple[str, ...] = (),
         memory_approvals: dict | None = None,
     ):
@@ -91,7 +105,7 @@ class SyncExecutor:
         )
         if approved_identity != identity:
             raise ExecutionError("Exact execution consent is required")
-        if writers_paused is not True:
+        if writers_paused is not True and allow_uncooperative_writers is not True:
             raise ExecutionError("Pause writers that ignore advisory locks before execution")
         if prepared.local.rules != approved_rules or prepared.remote.rules != approved_rules:
             raise ExecutionError("Selection rules require local approval")
@@ -183,6 +197,8 @@ class SyncExecutor:
                         raise ExecutionError("Reviewed local file changed before apply")
                 if self.store.fetch() != prepared.fetched_commit:
                     raise ExecutionError("Reviewed remote changed before apply")
+                if self.before_apply is not None:
+                    self.before_apply()
                 for path in changes:
                     self._memory(path, original.get(path), targets[path], memory_approvals)
                 record["stage"] = "applying"
@@ -190,7 +206,9 @@ class SyncExecutor:
                 for path in sorted(changes):
                     record["applying_path"] = path
                     self._save(record)
-                    locked.apply(path, original.get(path), targets[path])
+                    self._apply_file(
+                        locked, record, path, original.get(path), targets[path], memory_approvals
+                    )
                     record["applied_paths"].append(path)
                     record["applying_path"] = None
                     self._save(record)
@@ -203,6 +221,50 @@ class SyncExecutor:
             raise RecoveryRequired(
                 "Sync interrupted; inspect saved transaction before retrying"
             ) from None
+
+    def _mutation(self, kind, details):
+        # This scope only coordinates the caller's stop/generation lock with
+        # the exact typed effect. It never replaces consent or native policy.
+        if self.mutation_scope is None:
+            return nullcontext()
+        return self.mutation_scope(kind, details)
+
+    def _apply_file(self, locked, record, path, before, after, approvals):
+        started = False
+        try:
+            with self._mutation("file", {"path": path, "before": before, "after": after}):
+                # Acquiring admission may wait; policy must be fresh afterward.
+                self._check_inflight_policy(record, path, before, after, approvals)
+                started = True
+                locked.apply(path, before, after)
+        except Exception:
+            if not started and record.get("applying_path") == path:
+                record["applying_path"] = None
+                self._save(record)
+            raise
+
+    def _check_inflight_policy(self, record, path, before, after, approvals):
+        # A policy rejection happens before apply; durably clear that intent so
+        # recovery does not mistake this known non-write for an ambiguous crash.
+        try:
+            self._before_write(path, before, after, approvals)
+        except Exception:
+            record["applying_path"] = None
+            self._save(record)
+            raise
+
+    def _before_write(self, path, before, after, approvals):
+        # Hooks revalidate current policy; neither one is native approval by itself.
+        # Keep the all-file memory preflight and also revalidate immediately per write.
+        if self.before_apply is not None:
+            self.before_apply()
+        self._memory(path, before, after, approvals)
+        if self.before_write is not None:
+            try:
+                if self.before_write(path, before, after) is False:
+                    raise ValueError
+            except Exception:
+                raise ExecutionError("Current write policy blocked this result") from None
 
     def _memory(self, path, before, after, approvals):
         if path in {"memories/USER.md", "memories/MEMORY.md"} and before != after:
@@ -233,14 +295,41 @@ class SyncExecutor:
     def _publish(self, record):
         result, fetched = record["result"], record["fetched"]
         if result != fetched and record["stage"] not in {"published", "acknowledged"}:
+            # Publication is a separate authority boundary from local writes.
+            # This is a point-in-time check, not atomic host fencing.
+            if self.before_apply is not None:
+                self.before_apply()
             record["publish_started"] = True
             record["stage"] = "pushing"
             self._save(record)
+            # The durable save can block while authority changes. Recheck before
+            # invoking push; a known denial must not be recorded as a push.
             try:
-                self.store.publish(result, expected_remote=fetched)
+                if self.before_apply is not None:
+                    self.before_apply()
+            except Exception:
+                record["publish_started"] = False
+                record["stage"] = "applied"
+                self._save(record)
+                raise
+            push_started = False
+            try:
+                with self._mutation("push", {"commit": result, "expected_remote": fetched}):
+                    if self.before_apply is not None:
+                        self.before_apply()
+                    options = (
+                        {} if self.before_apply is None else {"before_push": self.before_apply}
+                    )
+                    push_started = True
+                    self.store.publish(result, expected_remote=fetched, **options)
             except Exception as error:
-                from .git_store import PublishRejected
+                from .git_store import PublishDenied, PublishRejected
 
+                if not push_started or isinstance(error, PublishDenied):
+                    record["publish_started"] = False
+                    record["stage"] = "applied"
+                    self._save(record)
+                    raise ExecutionError("Current policy blocked publication before push") from None
                 if isinstance(error, PublishRejected):
                     # Verified preflight mismatch: no push was attempted.
                     record["publish_started"] = False
@@ -249,7 +338,9 @@ class SyncExecutor:
                     raise RecoveryRequired(
                         "Remote advanced before push; reviewed result needs recomparison"
                     ) from None
-                # Lost responses must be reconciled by exact-result ancestry.
+                # Lost responses remain uncertain unless current authority permits reconciliation.
+                if self.before_apply is not None:
+                    self.before_apply()
                 try:
                     published = self.store.is_published(result)
                 except Exception:
@@ -260,6 +351,8 @@ class SyncExecutor:
                     raise RecoveryRequired(
                         "Publication rejected or unfinished; reconcile before retrying"
                     ) from None
+        if self.before_apply is not None:
+            self.before_apply()
         try:
             if not self.store.is_published(result):
                 raise RecoveryRequired("Prepared result is not published")
@@ -269,10 +362,14 @@ class SyncExecutor:
             raise RecoveryRequired(
                 "Publication outcome unknown; retain originals and pins"
             ) from None
+        if self.before_apply is not None:
+            self.before_apply()
         record["stage"] = "published"
         self._save(record)
         current = self.store.baseline()
         commit = None if current is None else current.commit
+        if self.before_apply is not None:
+            self.before_apply()
         if commit == record["baseline"]:
             self.store.acknowledge(result, tuple(record["observed"]), expected_commit=commit)
         elif (
@@ -283,6 +380,8 @@ class SyncExecutor:
             raise RecoveryRequired("Baseline changed outside this transaction")
         record["stage"] = "acknowledged"
         self._save(record)
+        if self.before_apply is not None:
+            self.before_apply()
         return self._complete(record, result, "completed")
 
     def _complete(self, record, commit, status):
@@ -377,19 +476,26 @@ class SyncExecutor:
         approved_identity: str,
         approved_rules,
         writers_paused: bool = False,
+        allow_uncooperative_writers: bool = False,
         memory_approvals: dict | None = None,
     ) -> ExecutionResult:
         """Explicit continue/restore only; never overwrite post-interruption edits."""
-        if action not in {"continue", "restore"} or writers_paused is not True:
+        if action not in {"continue", "restore"} or (
+            writers_paused is not True and allow_uncooperative_writers is not True
+        ):
             raise ExecutionError("Choose continue/restore and pause uncooperative writers")
         with self.journal.locked():
             record = self._load(approved_identity, approved_rules)
+            if self.before_apply is not None:
+                self.before_apply()
             try:
                 published = self.store.is_published(record["result"])
             except Exception:
                 raise RecoveryRequired(
                     "Publication outcome unknown; destructive recovery blocked"
                 ) from None
+            if self.before_apply is not None:
+                self.before_apply()
             if published and not (
                 record["result"] == record["fetched"]
                 and record["stage"] in {"prepared", "applying"}
@@ -481,7 +587,7 @@ class SyncExecutor:
                         record["stage"] = "applying"
                         record["applying_path"] = path
                         self._save(record)
-                    locked.apply(path, present, desired)
+                    self._apply_file(locked, record, path, present, desired, memory_approvals or {})
                     if action == "continue":
                         progress = record.setdefault("applied_paths", [])
                         if path not in progress:

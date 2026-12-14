@@ -5,21 +5,10 @@ import importlib
 import json
 import os
 import sys
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 from .snapshot import _open_root
-
-_SLASH_SOURCE = ContextVar("profile_sync_native_slash_source", default=None)
-
-# The current native messaging dispatcher passes raw_args without an authorized
-# source capability. Explicit-source paths below are internal, not transport support.
-UNSUPPORTED_MESSAGING = (
-    "Profile sync over messaging is unsupported: the native dispatcher provides no "
-    "trusted inbound source capability. Use an attended native CLI/TUI/Desktop session."
-)
 
 
 class HostContextError(RuntimeError):
@@ -54,6 +43,25 @@ def _source_platform(source):
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=True).encode()).hexdigest()
+
+
+def _canonical_bot_chat(home):
+    """Identify the canonical chat without creating or modifying its database."""
+    state = home / "state.db"
+    if not state.is_file() or state.is_symlink():
+        return None
+    db = importlib.import_module("hermes_state").SessionDB(db_path=state, read_only=True)
+    try:
+        row = db.get_session_by_title("Bot Chat")
+        if not row:
+            return None
+        tip = db.get_compression_tip(row["id"])
+        lineage = db.get_compression_lineage(tip)
+        if not lineage or tip not in lineage or row["id"] not in lineage:
+            raise ValueError
+        return lineage[0], frozenset(lineage)
+    finally:
+        db.close()
 
 
 @dataclass(frozen=True)
@@ -125,11 +133,14 @@ class HostIdentity:
                     raise ValueError
                 route = [surface, key or sid]
             else:
-                # Native plugin messaging dispatch supplies raw_args only; no
-                # public trusted source seam is available. Explicit-source paths
-                # are internal checks, not evidence of messaging support.
-                if source is None:
-                    raise HostContextError(UNSUPPORTED_MESSAGING)
+                # Recover only the genuine source captured by the native ingress
+                # hook; route strings or caller-provided objects are not authority.
+                from .messaging import current_source
+
+                actual_source = current_source()
+                if source is not None and source is not actual_source:
+                    raise ValueError
+                source = actual_source
                 if (
                     origin != surface
                     or not key
@@ -176,10 +187,13 @@ class HostIdentity:
                     raise ValueError
                 route = [surface, key, *values]
             home, fingerprint = _profile()
+            if surface in {"tui", "desktop"}:
+                canonical = _canonical_bot_chat(home)
+                if canonical is not None and all(
+                    value in canonical[1] for value in (key, sid) if value
+                ):
+                    route = ["bot-chat", canonical[0]]
             identity = cls(home, fingerprint, sid, key, surface, _digest([fingerprint, route]))
-            if surface not in local:
-                # A copied primitive route, never the caller's mutable source object.
-                _SLASH_SOURCE.set((identity, surface, tuple(values)))
             return identity
         except HostContextError:
             raise
@@ -189,42 +203,89 @@ class HostIdentity:
 
 def current_identity(**session_kwargs) -> HostIdentity:
     """Resolve host-only caller data; never pass model arguments into this seam."""
-    _SLASH_SOURCE.set(None)
     return HostIdentity.from_session(**session_kwargs)
 
 
-def _bound_identity(principal):
-    binding = _SLASH_SOURCE.get()
-    if binding is None:
-        identity = HostIdentity.from_session()
-    else:
-        original, platform, values = binding
-        source = SimpleNamespace(
-            platform=platform,
-            is_bot=False,
-            **dict(
-                zip(
-                    ("user_id", "chat_id", "chat_type", "thread_id", "scope_id", "profile"),
-                    values,
-                    strict=True,
-                )
-            ),
+def scheduled_bot_identity() -> HostIdentity:
+    """Resolve a profile's canonical chat for scheduling, never authorize a write."""
+    try:
+        home, fingerprint = _profile()
+        canonical = _canonical_bot_chat(home)
+        if canonical is None:
+            raise ValueError
+        root = canonical[0]
+        return HostIdentity(
+            home, fingerprint, "", "", "bot-chat", _digest([fingerprint, ["bot-chat", root]])
         )
-        identity = HostIdentity.from_session(source=source)
-        if identity != original:
-            raise HostContextError("Slash source binding changed")
+    except Exception:
+        raise HostContextError("Cannot resolve canonical Bot Chat in owning profile") from None
+
+
+def current_scheduled_review_identity() -> HostIdentity:
+    """Resolve a canonical Bot Chat for read-only review; this is not human consent."""
+    try:
+        context = importlib.import_module("gateway.session_context")
+        env = context.get_session_env
+        delegated = importlib.import_module("agent.delegation_context")
+        if delegated.is_delegated_child_process_context() is not False:
+            raise ValueError
+        if any(
+            env(name, "") not in ("", "0", "false", "off")
+            for name in ("HERMES_CRON_SESSION", "HERMES_KANBAN_TASK")
+        ):
+            raise ValueError
+        sid = env("HERMES_SESSION_ID", "")
+        key = env("HERMES_SESSION_KEY", "")
+        if any(type(value) is not str or value != value.strip() for value in (sid, key)):
+            raise ValueError
+        source = importlib.import_module("agent.session_source").session_source_for(
+            env("HERMES_SESSION_PLATFORM", "")
+        )
+        if source not in {"tui", "desktop", "oneshot"} or not (sid or key):
+            raise ValueError
+        home, fingerprint = _profile()
+        canonical = _canonical_bot_chat(home)
+        if canonical is None or any(value not in canonical[1] for value in (key, sid) if value):
+            raise ValueError
+        principal = _digest([fingerprint, ["bot-chat", canonical[0]]])
+        if _profile() != (home, fingerprint):
+            raise ValueError
+        return HostIdentity(home, fingerprint, sid, key, "bot-chat", principal)
+    except Exception:
+        raise HostContextError("Cannot verify canonical Bot Chat review context") from None
+
+
+def _bound_identity(principal):
+    identity = HostIdentity.from_session()
+    if identity.platform not in {"cli", "tui", "desktop", "local"}:
+        from .messaging import require_command
+
+        require_command()
     if identity.principal != principal:
         raise HostContextError("Direct slash principal changed")
     return identity
 
 
-def memory_guard(ctx, home, *, consent: str | None, principal: str):
-    """Build a per-execution guard from DIRECT HUMAN SLASH consent only.
+def _require_memory_policy_value():
+    """Do not treat a missing native approval value as a verified off policy."""
+    try:
+        config = importlib.import_module("hermes_cli.config").load_config_readonly()
+        if (
+            type(config) is not dict
+            or type(config.get("memory")) is not dict
+            or "write_approval" not in config["memory"]
+        ):
+            raise ValueError
+    except Exception:
+        raise HostContextError("Native memory approval policy is unavailable") from None
 
-    ``consent`` is the parent's opaque execution capability, never model input,
-    general tool approval, a pending native write id, or an approval-mode value.
-    The parent must bind each exact before/after with guard.bind_approval and
-    attestation=consent. This factory does not prompt, stage or mutate anything.
+
+def memory_guard(ctx, home, *, consent: str | None, principal: str):
+    """Build a per-execution guard; sync consent is not native approval.
+
+    Native-required writes stay blocked until an authenticated native approval
+    bridge exists. Policy-off writes still receive native safety validation.
+    This factory does not prompt, stage, approve or mutate anything.
     """
     identity = _bound_identity(principal)
     return native_memory(ctx, home, identity, consent, principal=principal)
@@ -248,34 +309,22 @@ def native_memory(ctx, home, identity, attestation, *, principal=None):
     def check_identity():
         if _bound_identity(principal) != identity:
             raise HostContextError("Direct slash calling context changed")
+        _require_memory_policy_value()
 
-    def validate(evidence):
-        check_identity()
-        return (
-            attestation is not None
-            and evidence.attestation == attestation
-            and evidence.profile_identity == guard.policy.profile_identity
-            and evidence.policy_digest == guard.policy.policy_digest
-        )
-
-    guard = native_memory_guard(ctx, profile_home=Path(home), approval_validator=validate)
+    check_identity()
+    # A sync execution digest is not a native memory approval. With no trusted
+    # native approval bridge, the guard must reject manual policy.
+    guard = native_memory_guard(ctx, profile_home=Path(home))
     return _ExecutionMemoryGuard(guard, check_identity, attestation)
 
 
-def validate_skill_policy(home, *, consent: str | None, principal: str) -> None:
-    """Check native skills policy before selected skill writes/apply/recovery.
+def _skill_approval_off():
+    """Require a known, consistent, currently-off native skills gate."""
+    config_module = importlib.import_module("hermes_cli.config")
+    wa = importlib.import_module("tools.write_approval")
 
-    Only the parent's direct slash exact-execution consent satisfies approval.
-    No general approval API or native pending-write staging is consulted.
-    """
-    try:
-        identity = _bound_identity(principal)
-        if Path(home) != identity.profile_home:
-            raise ValueError
-        if consent is not None and (type(consent) is not str or not consent):
-            raise ValueError
-        config = importlib.import_module("hermes_cli.config").load_config_readonly()
-        wa = importlib.import_module("tools.write_approval")
+    def value():
+        config = config_module.load_config_readonly()
         if (
             type(config) is not dict
             or type(config.get("skills")) is not dict
@@ -283,34 +332,70 @@ def validate_skill_policy(home, *, consent: str | None, principal: str) -> None:
             or wa.CONFIG_KEY != "write_approval"
         ):
             raise ValueError
-        value = config["skills"].get("write_approval", False)
-        if type(value) is bool:
-            needed = value
-        elif type(value) is str and value.strip().lower() in {
-            "on",
-            "true",
-            "yes",
-            "1",
-            "approve",
-            "enabled",
-            "off",
-            "false",
-            "no",
-            "0",
-            "disabled",
-            "",
-        }:
-            needed = value.strip().lower() in {"on", "true", "yes", "1", "approve", "enabled"}
-        else:
+        return config["skills"]["write_approval"]
+
+    before = value()
+    if type(before) is bool:
+        off = before is False
+    elif type(before) is str:
+        off = before.strip().lower() in {"off", "false", "no", "0", "disabled", ""}
+    else:
+        off = False
+    if not off or wa.write_approval_enabled(wa.SKILLS) is not False:
+        raise ValueError
+    after = value()
+    if type(before) is not type(after) or before != after:
+        raise ValueError
+
+
+def validate_skill_policy(home, *, consent: str | None, principal: str) -> None:
+    """Reject native-required skill approval; generic sync consent is not approval."""
+    try:
+        identity = _bound_identity(principal)
+        if Path(home) != identity.profile_home:
             raise ValueError
-        if wa.write_approval_enabled(wa.SKILLS) is not needed or (needed and consent is None):
+        if consent is not None and (type(consent) is not str or not consent):
             raise ValueError
+        _skill_approval_off()
         if _bound_identity(principal) != identity:
             raise ValueError
     except Exception:
         raise HostContextError(
             "Cannot authorize selected skill writes under native policy"
         ) from None
+
+
+def scheduled_memory_guard(ctx, home):
+    """Build the native guard only when memory approval is not required."""
+    from .memory_guard import native_memory_guard
+
+    profile = _profile()
+    if Path(home) != profile[0]:
+        raise HostContextError("Scheduled memory profile changed")
+
+    def check_identity():
+        if _profile() != profile:
+            raise HostContextError("Scheduled memory profile changed")
+        _require_memory_policy_value()
+
+    check_identity()
+    guard = native_memory_guard(ctx, profile_home=Path(home))
+    if guard.policy.write_approval != "off":
+        raise HostContextError("Native memory approval is required")
+    return _ExecutionMemoryGuard(guard, check_identity, None)
+
+
+def validate_scheduled_skill_policy(home) -> None:
+    """Permit unattended skill writes only when current native policy is off."""
+    try:
+        profile = _profile()
+        if Path(home) != profile[0]:
+            raise ValueError
+        _skill_approval_off()
+        if _profile() != profile:
+            raise ValueError
+    except Exception:
+        raise HostContextError("Native skill approval is required or unavailable") from None
 
 
 @dataclass(frozen=True)
@@ -327,8 +412,20 @@ class _ExecutionMemoryGuard:
         self.check_identity()
         if self.consent is None or attestation != self.consent:
             raise HostContextError("Missing matching direct slash execution consent")
-        return self.native.bind_approval(path, before, after, attestation=attestation)
+        if self.native.policy.write_approval != "off":
+            raise HostContextError(
+                "Native memory approval is required; sync consent is not approval"
+            )
+        # The native gate is off; there is no native approval to manufacture.
+        return None
 
     def validate(self, path, before, after, *, approval=None):
         self.check_identity()
-        return self.native.validate(path, before, after, approval=approval)
+        self.native.validate(path, before, after, approval=approval)
+        self.check_identity()
+        from .memory_guard import native_memory_guard
+
+        fresh = native_memory_guard(self.native.context, profile_home=self.native.profile_home)
+        if fresh.policy.policy_digest != self.native.policy.policy_digest:
+            raise HostContextError("Native memory policy changed during validation")
+        self.check_identity()

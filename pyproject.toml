@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77,<83"]
+requires = ["setuptools>=77,<84"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -15,7 +15,7 @@ dev = [
     "build>=1.2,<2",
     "pytest>=8.3,<10",
     "ruff>=0.11,<1",
-    "setuptools>=77,<83",
+    "setuptools>=77,<84",
 ]
 
 [project.scripts]
@@ -29,6 +29,7 @@ hermes_agent_sync = ["default-sync.yaml"]
 
 [tool.setuptools.data-files]
 "share/hermes-agent/plugins/profile-sync" = ["plugin.yaml"]
+"share/hermes-agent/plugins/profile-sync/scripts" = ["scripts/profile-sync-cron.py"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

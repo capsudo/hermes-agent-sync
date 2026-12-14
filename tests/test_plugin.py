@@ -22,6 +22,12 @@ class Context:
         self.tools = []
         self.commands = []
 
+    def register_hook(self, name, handler):
+        pass
+
+    def register_middleware(self, name, handler):
+        pass
+
     def register_tool(self, **kwargs):
         self.tools.append(kwargs)
 
@@ -67,9 +73,11 @@ def test_register_only_declares_tool_and_command(monkeypatch):
     assert parameters["required"] == ["action"]
     assert parameters["additionalProperties"] is False
     assert parameters["properties"] == {
-        "action": {"type": "string", "enum": ["check", "status", "answer", "cancel"]},
+        "action": {
+            "type": "string",
+            "enum": ["check", "status", "answer", "cancel"],
+        },
         "pending_id": {"type": "string"},
-        "answer": {"type": "string"},
     }
     assert "consent" in schema["description"].lower()
     assert [command["name"] for command in context.commands] == ["profile-sync"]
@@ -110,61 +118,34 @@ def test_tool_dispatches_unchanged_arguments_without_host_authority(monkeypatch,
     assert calls == ["context", "tool"]
 
 
-def test_command_forwards_raw_arguments_and_context_intact(monkeypatch):
-    plugin = load_plugin()
+def test_local_command_without_native_ingress_blocks_before_service(monkeypatch):
     context = Context()
-    plugin.register(context)
+    load_plugin().register(context)
     calls = []
-    source = object()
-    raw = " answer pending-17  Keep both.  "
 
     class Service:
         @classmethod
         def from_context(cls, ctx):
-            assert ctx is context
+            calls.append(ctx)
             return cls()
 
-        def command(self, raw_args, **kwargs):
-            calls.append((raw_args, kwargs))
-            return "Awaiting trusted human approval."
+        def command(self, *args, **kwargs):
+            calls.append(args)
+            return json.dumps({"status": "unexpected"})
 
     monkeypatch.setitem(
-        importlib.import_module("sys").modules,
-        "hermes_agent_sync.integration",
-        SimpleNamespace(SyncService=Service),
+        sys.modules, "hermes_agent_sync.integration", SimpleNamespace(SyncService=Service)
     )
-    handler = context.commands[0]["handler"]
-    assert (
-        handler(
-            raw,
-            session_id="session-17",
-            session_key="opaque:key",
+    result = json.loads(
+        context.commands[0]["handler"](
+            "answer pending-17 Keep both.",
+            session_id="synthetic",
             platform="telegram",
-            source=source,
+            source=object(),
         )
-        == "Awaiting trusted human approval."
     )
-    assert calls == [
-        (
-            raw,
-            {
-                "session_id": "session-17",
-                "session_key": "opaque:key",
-                "platform": "telegram",
-                "source": source,
-            },
-        )
-    ]
-    handler("status")
-    assert calls[-1] == (
-        "status",
-        {
-            "session_id": "",
-            "session_key": "",
-            "platform": "",
-            "source": None,
-        },
-    )
+    assert result["status"] == "error"
+    assert calls == []
 
 
 @pytest.mark.parametrize("raw_args", ["status", "check", "approve pending-17 --writers-paused"])
@@ -203,11 +184,11 @@ def test_native_gateway_raw_only_dispatch_reports_unsupported_before_service(mon
     monkeypatch.setitem(
         sys.modules, "hermes_agent_sync.integration", SimpleNamespace(SyncService=Service)
     )
-    result = json.loads(context.commands[0]["handler"](raw_args))
+    result = json.loads(__import__("asyncio").run(context.commands[0]["handler"](raw_args)))
     assert result["status"] == "error"
     assert "messaging" in result["message"].lower()
-    assert "unsupported" in result["message"].lower()
-    assert "CLI/TUI/Desktop" in result["message"]
+    assert "blocked" in result["message"].lower()
+    assert "private DM" in result["message"]
     assert calls == []
 
 
@@ -237,11 +218,11 @@ def test_native_gateway_tool_reports_unsupported_without_accepting_model_source(
         context.tools[0]["handler"]({"action": "status"}, source=object(), platform="cli")
     )
     assert result["status"] == "error"
-    assert "messaging is unsupported" in result["message"]
+    assert "Messaging sync blocked" in result["message"]
     assert calls == []
 
 
-def test_registered_descriptions_state_native_messaging_limitation():
+def test_registered_descriptions_require_private_messaging_and_direct_approval():
     context = Context()
     load_plugin().register(context)
     for description in (
@@ -249,8 +230,9 @@ def test_registered_descriptions_state_native_messaging_limitation():
         context.tools[0]["schema"]["description"],
     ):
         assert "messaging" in description.lower()
-        assert "unsupported" in description.lower()
-        assert "CLI/TUI/Desktop" in description
+        assert "private" in description.lower()
+        assert "approval" in description.lower()
+        assert "blocked" in description.lower()
 
 
 @pytest.mark.parametrize("stale_installed", [False, True])
@@ -283,6 +265,8 @@ plugin = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = plugin
 spec.loader.exec_module(plugin)
 class Context:
+    def register_hook(self, name, handler): pass
+    def register_middleware(self, name, handler): pass
     def register_tool(self, **kwargs): self.tool = kwargs
     def register_command(self, name, handler, **kwargs): self.command = handler
     def __getattr__(self, name): raise AssertionError("Unexpected context access: " + name)
@@ -341,7 +325,12 @@ def test_manifest_declares_native_identity_dependencies_and_only_connection_poli
     assert manifest["provides_tools"] == ["profile_sync"]
     assert manifest["python_dependencies"] == project["dependencies"] == ["PyYAML>=6,<7"]
     schema = manifest["config_schema"]
-    assert set(schema) == {"data-repo-url", "data-repo-branch", "memory-guard-enabled"}
+    assert set(schema) == {
+        "data-repo-url",
+        "data-repo-branch",
+        "memory-guard-enabled",
+        "scheduled-enabled",
+    }
     for key in ("data-repo-url", "data-repo-branch"):
         assert schema[key]["type"] == "str"
         assert schema[key]["default"] == ""
@@ -350,6 +339,9 @@ def test_manifest_declares_native_identity_dependencies_and_only_connection_poli
     assert schema["memory-guard-enabled"]["type"] == "bool"
     assert schema["memory-guard-enabled"]["default"] is False
     assert "opt" in schema["memory-guard-enabled"]["description"].lower()
+    assert schema["scheduled-enabled"]["type"] == "bool"
+    assert schema["scheduled-enabled"]["default"] is False
+    assert "opt" in schema["scheduled-enabled"]["description"].lower()
     assert not manifest.get("capabilities")
 
 
@@ -359,7 +351,8 @@ def test_packaging_advertises_plugin_entrypoint_and_help_only_development_comman
         "profile-sync": "hermes_agent_sync.plugin:register"
     }
     assert project["scripts"] == {"hermes-agent-sync": "hermes_agent_sync.cli:main"}
-    assert "setuptools>=77,<83" in project["optional-dependencies"]["dev"]
+    # Version compatibility is checked for build and dev in test_installation_compatibility.
+    assert any(value.startswith("setuptools") for value in project["optional-dependencies"]["dev"])
 
 
 def test_distributions_ship_native_wrapper_manifest_and_loadable_wheel_entrypoint(tmp_path):
@@ -426,6 +419,8 @@ dist = importlib.metadata.distribution("hermes-agent-sync")
 entry, = [ep for ep in dist.entry_points if ep.group == "hermes_agent.plugins"]
 assert entry.name == "profile-sync"
 class Context:
+    def register_hook(self, name, handler): pass
+    def register_middleware(self, name, handler): pass
     def register_tool(self, **kwargs): self.tool = kwargs
     def register_command(self, name, handler, **kwargs): self.command = handler
 context = Context()
@@ -453,3 +448,82 @@ print("wheel metadata and dispatch verified")
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "wheel metadata and dispatch verified"
+
+
+def test_native_schema_omits_scheduled_review_and_write_consent():
+    context = Context()
+    load_plugin().register(context)
+    schema = context.tools[0]["schema"]
+    actions = schema["parameters"]["properties"]["action"]["enum"]
+    assert "scheduled-review" not in actions
+    assert "approve" not in actions
+    assert "execute" not in actions
+    assert "answer" in actions
+
+
+def test_distributions_ship_profile_local_cron_wrapper(tmp_path):
+    import tarfile
+    import zipfile
+
+    result = subprocess.run(
+        [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(tmp_path / "dist")],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    (sdist,) = (tmp_path / "dist").glob("*.tar.gz")
+    (wheel,) = (tmp_path / "dist").glob("*.whl")
+    with tarfile.open(sdist) as archive:
+        names = {name.partition("/")[2] for name in archive.getnames()}
+        assert "scripts/profile-sync-cron.py" in names
+    with zipfile.ZipFile(wheel) as archive:
+        matches = [name for name in archive.namelist() if name.endswith("/profile-sync-cron.py")]
+        assert len(matches) == 1
+        assert archive.read(matches[0]) == (ROOT / "scripts/profile-sync-cron.py").read_bytes()
+
+
+def test_native_schema_marks_scheduled_runner_blocked():
+    context = Context()
+    load_plugin().register(context)
+    description = context.tools[0]["schema"]["description"]
+    assert "scheduled" in description.lower()
+    assert "disabled" in description.lower()
+
+
+def test_tool_description_does_not_invite_model_to_invent_human_answer():
+    context = Context()
+    load_plugin().register(context)
+    description = context.tools[0]["schema"]["description"].lower()
+    assert "never supply an answer argument" in description
+    assert "requesting conversation" in description
+    assert "original user turn" in description
+    assert "answer" not in context.tools[0]["schema"]["parameters"]["properties"]
+
+
+def test_native_schema_does_not_invite_bot_chat_scheduled_review():
+    context = Context()
+    load_plugin().register(context)
+    schema = context.tools[0]["schema"]
+    actions = schema["parameters"]["properties"]["action"]["enum"]
+    description = schema["description"].lower()
+    assert "scheduled-review" not in actions
+    assert "automatic/scheduled synchronization is disabled" in description
+
+
+def test_plugin_descriptions_do_not_promise_unverified_dm_human_ingress():
+    from hermes_agent_sync.plugin import register
+
+    context = Context()
+    register(context)
+    for description in (
+        context.commands[0]["description"],
+        context.tools[0]["schema"]["description"],
+    ):
+        lowered = description.lower()
+        assert "supported authorized private messaging" not in lowered
+        assert "direct answer commands work" not in lowered
+        assert "private messaging" in lowered
+        assert "blocked" in lowered

@@ -27,6 +27,10 @@ class PublishRejected(GitError):
     """Fresh preflight tip differs; no push was attempted by this publication."""
 
 
+class PublishDenied(GitError):
+    """Authority check failed before invoking push; publication was not sent."""
+
+
 _TIMEOUT = 30
 _MAX_OUTPUT = 16 * 1024 * 1024
 
@@ -704,13 +708,19 @@ class GitStore:
             "update-ref", "--no-deref", "--stdin", data=("\n".join(updates) + "\n").encode("ascii")
         )
 
-    def publish(self, commit: str, *, expected_remote: str) -> None:
+    def publish(self, commit: str, *, expected_remote: str, before_push=None) -> None:
         """Publish by normal fast-forward push after checking the exact reviewed tip."""
         commit = self._commit(commit)
         expected_remote = self._commit(expected_remote)
         if self.fetch() != expected_remote:
             raise PublishRejected("Remote destination changed; retry comparison")
         self._git("merge-base", "--is-ancestor", expected_remote, commit)
+        # Revalidate after blocking preflight. This is not an atomic host fence.
+        if before_push is not None:
+            try:
+                before_push()
+            except Exception:
+                raise PublishDenied("Current policy blocked publication before push") from None
         self._git(
             "push",
             "--porcelain",

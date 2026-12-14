@@ -213,6 +213,7 @@ def review_plan(
     *,
     binding: str,
     max_attempts: int = 2,
+    before_attempt=None,
 ) -> ReviewResult:
     """Review all actual changes as one semantic batch outside the live profile.
 
@@ -234,6 +235,9 @@ def review_plan(
         raise ReviewError("A model reviewer is required")
     request = build_review_request(plan, binding=binding)
     for _ in range(max_attempts):
+        # Authority failures are not model failures and must never be retried.
+        if before_attempt is not None:
+            before_attempt()
         try:
             text = reviewer.complete(request)
             decisions = parse_response(text, request.request_id, request.paths)

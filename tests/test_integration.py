@@ -110,7 +110,7 @@ def test_questions_restart_answer_no_implicit_approval(service):
     assert tool(build(), action="check")["pending_id"] == pending
     assert len(llm.calls) == 1
     llm.ask = False
-    result = tool(build(), action="answer", pending_id=pending, answer="Keep remote")
+    result = json.loads(build().command("answer " + pending + " Keep remote"))
     assert result["status"] == "ready", result
     assert not (home / "SOUL.md").exists()
     assert len(llm.calls) == 2
@@ -123,7 +123,7 @@ def test_stale_answer_blocks_model_and_apply(service):
     llm.ask = True
     assert json.loads(build().command("setup " + pending))["status"] == "pending"
     (home / "SOUL.md").write_bytes(b"later user edit")
-    result = tool(build(), action="answer", pending_id=pending, answer="Use remote")
+    result = json.loads(build().command("answer " + pending + " Use remote"))
     assert result["status"] == "stale", result
     assert len(llm.calls) == 1
     assert (home / "SOUL.md").read_bytes() == b"later user edit"
@@ -159,7 +159,7 @@ def test_whole_file_deletion_requires_direct_command(service, git_repositories, 
     pid = waiting["pending_id"]
     assert waiting["status"] == "pending"
     assert json.loads(build().command("approve " + pid + " --writers-paused"))["status"] == "error"
-    assert tool(build(), action="answer", pending_id=pid, answer="delete it")["status"] == "pending"
+    assert json.loads(build().command("answer " + pid + " delete it"))["status"] == "pending"
     confirmed = json.loads(build().command("delete " + pid + " SOUL.md"))
     assert confirmed["status"] == "ready", confirmed
     result = json.loads(build().command("approve " + pid + " --writers-paused"))
@@ -322,6 +322,7 @@ sys.modules['hermes_agent_sync']=poison
 spec=importlib.util.spec_from_file_location('hermes_test_directory',root+'/__init__.py',submodule_search_locations=[root])
 module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
 class Context:
+    def register_hook(self,*args,**kw): pass
     def register_tool(self,**kw): self.tool=kw
     def register_command(self,*args,**kw): pass
 ctx=Context();module.register(ctx)
@@ -381,7 +382,7 @@ def test_interrupted_noop_has_recoverable_execution_identity(service, monkeypatc
     assert not llm.calls
 
 
-def test_tool_answers_require_exact_pending_id(service):
+def test_direct_answers_require_exact_pending_id(service):
     build, home, llm, left = service
     first = tool(build(), action="check")["pending_id"]
     llm.ask = True
@@ -392,13 +393,14 @@ def test_tool_answers_require_exact_pending_id(service):
     llm.ask = False
     calls = len(llm.calls)
     for args in ({}, {"pending_id": None}, {"pending_id": ""}, {"pending_id": first}):
-        result = tool(build(), action="answer", answer="Keep the previous change", **args)
+        pid = args.get("pending_id")
+        words = "answer " + (pid if type(pid) is str else "") + " Keep the previous change"
+        result = json.loads(build().command(words))
         assert result["status"] == "error", result
         assert len(llm.calls) == calls
     assert tool(build(), action="status")["status"] == "pending"
     assert (
-        tool(build(), action="answer", pending_id=second, answer="Keep this change")["status"]
-        == "ready"
+        json.loads(build().command("answer " + second + " Keep this change"))["status"] == "ready"
     )
 
 
@@ -442,3 +444,203 @@ def test_tool_cancel_requires_exact_pending_id(service):
     for args in ({}, {"pending_id": None}, {"pending_id": ""}, {"pending_id": first}):
         assert tool(build(), action="cancel", **args)["status"] == "error"
     assert tool(build(), action="status")["pending_id"] == second
+
+
+def test_manual_question_guidance_preserves_same_chat_and_fails_closed(service):
+    build, home, llm, _ = service
+    pending_id = tool(build(), action="check")["pending_id"]
+    llm.ask = True
+    result = json.loads(build().command("setup " + pending_id))
+    assert result["status"] == "pending"
+    guidance = result["next"]
+    assert "same local conversation" in guidance
+    assert "original reply" in guidance
+    assert "without supplying answer text" in guidance
+    assert "does not approve" in guidance
+    assert not (home / "SOUL.md").exists()
+
+
+def test_scheduled_question_guidance_separates_clarification_from_approval(service):
+    build, home, llm, _ = service
+    svc = build()
+    pending_id = tool(svc, action="check")["pending_id"]
+    llm.ask = True
+    assert json.loads(svc.command("setup " + pending_id))["status"] == "pending"
+    with svc.state.locked():
+        state = svc._load()
+        state["pending"]["scheduled_settings"] = {"memory-guard-enabled": False}
+        state["pending"]["delivery"] = "delivered"
+        svc._save(state)
+    result = tool(svc, action="status")
+    assert result["status"] == "pending"
+    assert "Bot Chat" in result["next"]
+    assert f"/profile-sync answer {pending_id} {result['revision']} TEXT" in result["next"]
+    assert "does not approve file writes or deletions" in result["next"]
+    assert "plain-text reply continuation remains blocked" in result["next"]
+    assert "explicitly approve" in result["next"]
+    assert not (home / "SOUL.md").exists()
+
+
+def test_direct_answer_requires_unchanged_pending_question_during_review(service):
+    """A reviewed result cannot be published for a replaced question."""
+    build, home, llm, _ = service
+    svc = build()
+    pid = tool(svc, action="check")["pending_id"]
+    llm.ask = True
+    assert json.loads(svc.command("setup " + pid))["status"] == "pending"
+    llm.ask = False
+    complete = llm.complete
+
+    def replace_question(**kwargs):
+        response = complete(**kwargs)
+        state = svc._load()
+        state["pending"]["review"]["outcomes"][0]["question"] = "A different question?"
+        svc._save(state)
+        return response
+
+    llm.complete = replace_question
+    result = json.loads(svc.command("answer " + pid + " Keep remote"))
+    assert result["status"] == "error", result
+    state = svc.state.read()["pending"]
+    assert state["status"] != "ready"
+    assert state["review"]["outcomes"][0]["question"] == "A different question?"
+    assert not (home / "SOUL.md").exists()
+
+
+def test_answer_discards_review_if_profile_changes_during_wait(service):
+    build, home, llm, _ = service
+    svc = build()
+    pid = tool(svc, action="check")["pending_id"]
+    llm.ask = True
+    assert json.loads(svc.command("setup " + pid))["status"] == "pending"
+    llm.ask = False
+    complete = llm.complete
+
+    def change_profile(**kwargs):
+        response = complete(**kwargs)
+        (home / "SOUL.md").write_bytes(b"user edit during review")
+        return response
+
+    llm.complete = change_profile
+    result = json.loads(svc.command("answer " + pid + " Keep remote"))
+    assert result["status"] == "error", result
+    assert svc.state.read()["pending"]["status"] != "ready"
+    assert (home / "SOUL.md").read_bytes() == b"user edit during review"
+
+
+def test_reviewing_an_answer_cannot_be_resumed_as_new_authority(service):
+    build, home, llm, _ = service
+    svc = build()
+    pid = tool(svc, action="check")["pending_id"]
+    llm.ask = True
+    assert json.loads(svc.command("setup " + pid))["status"] == "pending"
+    complete = llm.complete
+
+    def replace_question(**kwargs):
+        response = complete(**kwargs)
+        state = svc._load()
+        state["pending"]["review"]["outcomes"][0]["question"] = "A different question?"
+        svc._save(state)
+        return response
+
+    llm.complete = replace_question
+    assert json.loads(svc.command("answer " + pid + " Keep remote"))["status"] == "error"
+    assert svc.state.read()["pending"]["status"] == "reviewing"
+    calls = len(llm.calls)
+    llm.complete = complete
+    result = json.loads(svc.command("resume " + pid))
+    assert result["status"] == "error", result
+    assert len(llm.calls) == calls
+    assert (
+        svc.state.read()["pending"]["review"]["outcomes"][0]["question"] == "A different question?"
+    )
+    assert not (home / "SOUL.md").exists()
+
+
+@pytest.mark.parametrize("surface", ["tool", "command"])
+@pytest.mark.parametrize("change", ["revoked", "principal", "profile", "destination"])
+@pytest.mark.parametrize("boundary", ["after-load", "after-render"])
+def test_status_revalidates_identity_at_read_and_response_boundaries(
+    service, monkeypatch, surface, change, boundary
+):
+    """A delayed read or presentation must not return a stale private preview."""
+    build, home, _, _ = service
+    svc = build()
+    initial = tool(svc, action="check")
+    assert initial["status"] == "setup-required"
+    assert "remote" in json.dumps(initial)
+    identity = SimpleNamespace(profile_home=home, principal="fixture-user", platform="cli")
+    state = SimpleNamespace(identity=identity, enabled=True, url=svc.repo_url)
+
+    def provider(**kwargs):
+        if not state.enabled:
+            raise RuntimeError("revoked")
+        return state.identity
+
+    svc.identity_provider = provider
+    svc.context.get_config = lambda key, default=None: {
+        "data-repo-url": state.url,
+        "data-repo-branch": svc.branch,
+    }.get(key, default)
+    calls = []
+    name = "_load" if boundary == "after-load" else "_status"
+    original = getattr(svc, name)
+
+    def delayed(*args):
+        result = original(*args)
+        calls.append(name)
+        if change == "revoked":
+            state.enabled = False
+        elif change == "principal":
+            state.identity = SimpleNamespace(profile_home=home, principal="other", platform="cli")
+        elif change == "profile":
+            state.identity = SimpleNamespace(
+                profile_home=home / "other", principal="fixture-user", platform="cli"
+            )
+        else:
+            state.url = "different-destination"
+        return result
+
+    # Both routes must work before injecting a delay, with the private preview present.
+    positive = (
+        tool(svc, action="status") if surface == "tool" else json.loads(svc.command("status"))
+    )
+    assert positive["status"] == "setup-required"
+    assert "remote" in json.dumps(positive)
+    monkeypatch.setattr(svc, name, delayed)
+    result = tool(svc, action="status") if surface == "tool" else json.loads(svc.command("status"))
+    assert calls == [name]
+    assert result["status"] == "error", result
+    assert "remote" not in json.dumps(result)
+
+
+def test_manual_model_review_does_not_retry_after_identity_is_revoked(service):
+    build, home, llm, _ = service
+    initial = json.loads(build().tool({"action": "check"}))["pending_id"]
+    assert json.loads(build().command("setup " + initial))["status"] == "ready"
+    assert (
+        json.loads(build().command("approve " + initial + " --writers-paused"))["status"]
+        == "completed"
+    )
+    (home / "SOUL.md").write_bytes(b"changed")
+    svc = build()
+    original_identity = svc.identity_provider
+    live = True
+    calls = []
+
+    def identity(**kwargs):
+        if not live:
+            raise ValueError("identity revoked")
+        return original_identity(**kwargs)
+
+    def revoked_attempt(**kwargs):
+        nonlocal live
+        calls.append(1)
+        live = False
+        return SimpleNamespace(text="not valid JSON")
+
+    svc.identity_provider = identity
+    llm.complete = revoked_attempt
+    result = json.loads(svc.tool({"action": "check"}))
+    assert result["status"] == "error"
+    assert calls == [1]

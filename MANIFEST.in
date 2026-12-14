@@ -1,4 +1,8 @@
 include __init__.py plugin.yaml
+include DEVELOPMENT.md
+include scripts/profile-sync-cron.py
+include scripts/setup-hermes-tests.py scripts/run-native-tests.py scripts/check-plugin-install.py
+include tests/hermes-runtime.lock.json
 recursive-include tests *.py
 prune .private
 prune .scratch
